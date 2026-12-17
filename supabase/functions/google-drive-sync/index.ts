@@ -104,7 +104,11 @@ async function authorize(request: Request, action: Action, trigger?: 'manual' | 
     return authorizeAppsScript(token)
   }
   const { data: userData, error: userError } = await service.auth.getUser(token)
-  if (userError || !userData.user) throw new Error('Sesión inválida')
+  if (userError || !userData.user) {
+    // Bound Apps Script deployments may omit custom headers. Only accept a
+    // non-Supabase token if Google verifies it and it maps to an active admin.
+    return authorizeAppsScript(token)
+  }
   const { data: profile, error: profileError } = await service
     .from('profiles')
     .select('id,role,active')
@@ -223,28 +227,42 @@ async function pushSystemToDrive(
 
     const { data: appointments, error } = await service
       .from('appointments')
-      .select('id,appointment_date,event_date,start_time,status,internal_notes,workshop_observation,spreadsheet_status,updated_at,client:clients(id,first_name,last_name),appointment_type:appointment_types(name),order:orders!appointments_order_id_fkey(order_sequence)')
-      .neq('status', 'cancelled')
+      .select('id,client_id,appointment_date,event_date,start_time,status,internal_notes,workshop_observation,spreadsheet_status,sales_guide_number,updated_at,client:clients(id,first_name,last_name),appointment_type:appointment_types(name,category),order:orders!appointments_order_id_fkey(order_sequence,workshop_order_number)')
       .order('appointment_date', { ascending: true })
       .order('start_time', { ascending: true })
     if (error) throw error
 
+    const salesByClient = new Map<string, Array<{ moment: string; guide: string | null }>>()
+    for (const raw of appointments ?? []) {
+      const appointment = raw as Record<string, any>
+      const type = firstRelation(appointment.appointment_type)
+      if (type?.category !== 'sale') continue
+      const sales = salesByClient.get(appointment.client_id) ?? []
+      sales.push({
+        moment: appointmentMoment(appointment.appointment_date, appointment.start_time),
+        guide: textValue(appointment.sales_guide_number) || null,
+      })
+      salesByClient.set(appointment.client_id, sales)
+    }
+
+    const activeAppointments = (appointments ?? []).filter((item: any) => item.status !== 'cancelled')
     const visibleRows: unknown[][] = []
     const hiddenRows: unknown[][] = []
-    for (const raw of appointments ?? []) {
+    for (const raw of activeAppointments) {
       const appointment = raw as Record<string, any>
       const client = firstRelation(appointment.client)
       const type = firstRelation(appointment.appointment_type)
       const order = firstRelation(appointment.order)
       const name = `${client?.first_name ?? ''} ${client?.last_name ?? ''}`.trim()
       const typeName = type?.name ?? ''
+      const guide = guideForAppointment(appointment, type, order, salesByClient)
       const observation = appointment.workshop_observation
         ?? observationsById.get(appointment.id)
         ?? observationsByComposite.get(compositeKey(name, typeName, appointment.appointment_date))
         ?? ''
       visibleRows.push([
         name,
-        order?.order_sequence ? `PED-${String(order.order_sequence).padStart(5, '0')}` : '',
+        guide ?? '',
         typeName,
         sheetDateNumber(appointment.appointment_date),
         textValue(appointment.start_time).slice(0, 5),
@@ -278,9 +296,9 @@ async function pushSystemToDrive(
         ],
       }),
     })
-    await refreshCalendarAndControl(config, appointments ?? [])
+    await refreshCalendarAndControl(config, activeAppointments)
 
-    const summary = { exported: visibleRows.length }
+    const summary = { exported: visibleRows.length, guidesExported: visibleRows.reduce((count, row) => count + (textValue(row[1]) ? 1 : 0), 0) }
     await finishRun(runId, 'completed', { read_count: visibleRows.length, updated_count: visibleRows.length, summary })
     await service.from('google_drive_sync_config').update({ last_export_at: new Date().toISOString(), last_error: null, last_summary: summary }).eq('id', 1)
     return summary
@@ -802,6 +820,34 @@ function compositeKey(name: string, type: string, date: string) {
   return `${normalize(name)}|${normalize(type)}|${date}`
 }
 
+function appointmentMoment(date: string, time: unknown) {
+  return `${date}T${textValue(time).slice(0, 5)}`
+}
+
+function guideForAppointment(
+  appointment: Record<string, any>,
+  type: Record<string, any> | null,
+  order: Record<string, any> | null,
+  salesByClient: Map<string, Array<{ moment: string; guide: string | null }>>,
+) {
+  // The guide stored directly on a Prueba or Entrega must take precedence.
+  // A client may have no linked Venta (or several separate sales).
+  const appointmentGuide = textValue(appointment.sales_guide_number)
+  if (appointmentGuide) return appointmentGuide
+
+  const orderGuide = textValue(order?.workshop_order_number)
+  if (orderGuide) return orderGuide
+
+  if (type?.category === 'sale') return null
+
+  const targetMoment = appointmentMoment(appointment.appointment_date, appointment.start_time)
+  const sales = salesByClient.get(appointment.client_id) ?? []
+  for (let index = sales.length - 1; index >= 0; index -= 1) {
+    if (sales[index].moment <= targetMoment && sales[index].guide) return sales[index].guide
+  }
+  return null
+}
+
 function textValue(value: unknown) {
   return value == null ? '' : String(value).trim()
 }
@@ -818,3 +864,4 @@ function firstRelation(value: any) {
 function json(payload: unknown, status = 200) {
   return new Response(JSON.stringify(payload), { status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
 }
+

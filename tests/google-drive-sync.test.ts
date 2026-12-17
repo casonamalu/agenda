@@ -26,10 +26,12 @@ test('la carga usa los RPC normales, conserva IDs ocultos y protege cambios de c
   assert.match(edge, /isHardBlockReason/)
   assert.match(edge, /orders!appointments_order_id_fkey/)
   assert.match(edge, /formatError/)
-  assert.match(edge, /\.neq\('status', 'cancelled'\)/)
+  assert.match(edge, /item\.status !== 'cancelled'/)
   assert.match(edge, /CALENDARIO/)
   assert.match(edge, /SINCRONIZACIÓN/)
   assert.match(edge, /sheetDateNumber/)
+  assert.match(edge, /const appointmentGuide = textValue\(appointment\.sales_guide_number\)/)
+  assert.match(edge, /if \(appointmentGuide\) return appointmentGuide/)
   assert.match(edge, /x-google-apps-script/)
 })
 
